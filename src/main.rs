@@ -1,10 +1,11 @@
-use std::{collections::{HashMap, HashSet}, env, fs, path::Path};
+use std::{collections::{HashMap, HashSet}, env, fs, path::Path, time::Duration};
 
 use adbc_core::{options::{AdbcVersion, OptionDatabase}, Connection, LOAD_FLAG_DEFAULT};
 use adbc_driver_manager::ManagedDriver;
 use anyhow::{bail, Context, Result};
 use arrow_schema::{DataType, Field, Schema};
 use chrono::{DateTime, Utc};
+use indicatif::{ProgressBar, ProgressStyle};
 use serde::Deserialize;
 use url::Url;
 
@@ -82,22 +83,25 @@ fn main() -> Result<()> {
 
     let now = Utc::now();
     for (index, (group_name, table)) in jobs.iter().enumerate() {
-        println!("[{}/{}] Loading {table} ({group_name})", index + 1, jobs.len());
+        let progress = ProgressBar::new_spinner();
+        progress.set_style(ProgressStyle::with_template("{spinner:.cyan} {msg}")?);
+        progress.enable_steady_tick(Duration::from_millis(100));
+        progress.set_message(format!("[{}/{}] Loading {table} ({group_name})", index + 1, jobs.len()));
         let group = config.groups.get(group_name).unwrap();
         let from = checkpoints.get(table)
             .map(|v| v.parse::<DateTime<Utc>>())
             .transpose()
             .with_context(|| format!("Invalid checkpoint for {table}"))?
             .or_else(|| group.initial_from.as_deref().and_then(|v| v.parse().ok()));
-        load_table(&mut source, &mut target, &config, group, table, from, now)
+        load_table(&mut source, &mut target, &config, group, table, from, now, &progress)
             .with_context(|| format!("Loading {table}"))?;
         save_checkpoint(&state_path, &checkpoints, table, now)?;
-        println!("[{}/{}] Loaded {table}; checkpoint saved", index + 1, jobs.len());
+        progress.finish_with_message(format!("[OK] {table}: checkpoint saved"));
     }
     Ok(())
 }
 
-fn load_table(source: &mut impl Connection, target: &mut impl Connection, config: &Config, group: &TableGroup, table: &str, from: Option<DateTime<Utc>>, to: DateTime<Utc>) -> Result<()> {
+fn load_table(source: &mut impl Connection, target: &mut impl Connection, config: &Config, group: &TableGroup, table: &str, from: Option<DateTime<Utc>>, to: DateTime<Utc>, progress: &ProgressBar) -> Result<()> {
     let source_table = format!("{}.[dbo].{}", quote_mssql(&config.databases.source.database), quote_mssql(table));
     let where_sql = dynamic_where(group, from, to)?;
     let projection_query = format!("SELECT TOP (0) * FROM {source_table}{where_sql}");
@@ -125,6 +129,7 @@ fn load_table(source: &mut impl Connection, target: &mut impl Connection, config
     while let Some(batch) = reader.next() {
         let batch = batch?;
         rows += batch.num_rows();
+        progress.set_message(format!("Appending {table}: {rows} rows"));
         let mut insert = target.new_statement()?;
         insert.set_sql_query(&insert_sql)?;
         insert.bind(batch)?;
