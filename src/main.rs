@@ -1,0 +1,186 @@
+use std::{collections::{HashMap, HashSet}, env, fs, path::Path};
+
+use adbc_core::{options::{AdbcVersion, OptionDatabase}, Connection, LOAD_FLAG_DEFAULT};
+use adbc_driver_manager::ManagedDriver;
+use anyhow::{bail, Context, Result};
+use arrow_schema::{DataType, Field, Schema};
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use url::Url;
+
+#[derive(Debug, Deserialize)]
+struct Config {
+    databases: Databases,
+    table_types: Vec<String>,
+    #[serde(flatten)]
+    groups: HashMap<String, TableGroup>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Databases { source: SourceConfig, target: TargetConfig }
+
+#[derive(Debug, Deserialize)]
+struct SourceConfig { server: String, database: String, user: String, password: String }
+
+#[derive(Debug, Deserialize)]
+struct TargetConfig {
+    host: String,
+    #[serde(default = "default_port")]
+    port: u16,
+    database: String,
+    user: String,
+    password: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TableGroup {
+    tables: Vec<String>,
+    where_clause: Option<String>,
+    date_column: Option<String>,
+    initial_from: Option<String>,
+}
+
+type Checkpoints = HashMap<String, String>;
+
+fn default_port() -> u16 { 8123 }
+
+fn main() -> Result<()> {
+    let config_path = env::args().nth(1).unwrap_or_else(|| "config/pipeline.yml".into());
+    let state_path = env::var("DAILY_STATE_FILE").unwrap_or_else(|_| "state/checkpoints.json".into());
+    let raw = fs::read_to_string(&config_path).with_context(|| format!("Reading {config_path}"))?;
+    let config: Config = serde_yaml::from_str(&expand_environment(&raw)?)
+        .with_context(|| format!("Parsing {config_path}"))?;
+    let checkpoints = load_checkpoints(&state_path)?;
+
+    let mut seen = HashSet::new();
+    let mut jobs = Vec::new();
+    for group_name in &config.table_types {
+        let group = config.groups.get(group_name)
+            .with_context(|| format!("Missing table group {group_name:?}"))?;
+        for table in &group.tables {
+            if !seen.insert(table.to_lowercase()) { bail!("Table {table:?} is listed more than once"); }
+            jobs.push((group_name.clone(), table.clone()));
+        }
+    }
+    if jobs.is_empty() { bail!("No tables configured in table_types"); }
+
+    let mut source_driver = ManagedDriver::load_from_name("mssql", None, AdbcVersion::default(), LOAD_FLAG_DEFAULT, None)
+        .context("Loading ADBC MSSQL driver; install it with `dbc install mssql`")?;
+    let source_db = source_driver.new_database_with_opts([(OptionDatabase::Uri, mssql_uri(&config.databases.source)?.into())])?;
+    let mut source = source_db.new_connection()?;
+
+    let mut target_driver = ManagedDriver::load_from_name("clickhouse", None, AdbcVersion::default(), LOAD_FLAG_DEFAULT, None)
+        .context("Loading ADBC ClickHouse driver; install it with `dbc install clickhouse`")?;
+    let target_db = target_driver.new_database_with_opts([
+        (OptionDatabase::Uri, clickhouse_uri(&config.databases.target)?.into()),
+        (OptionDatabase::Username, config.databases.target.user.clone().into()),
+        (OptionDatabase::Password, config.databases.target.password.clone().into()),
+    ])?;
+    let mut target = target_db.new_connection()?;
+    let db = quote_ch(&config.databases.target.database);
+    execute_update(&mut target, &format!("CREATE DATABASE IF NOT EXISTS {db}"))?;
+
+    let now = Utc::now();
+    for (index, (group_name, table)) in jobs.iter().enumerate() {
+        println!("[{}/{}] Loading {table} ({group_name})", index + 1, jobs.len());
+        let group = config.groups.get(group_name).unwrap();
+        let from = checkpoints.get(table)
+            .map(|v| v.parse::<DateTime<Utc>>())
+            .transpose()
+            .with_context(|| format!("Invalid checkpoint for {table}"))?
+            .or_else(|| group.initial_from.as_deref().and_then(|v| v.parse().ok()));
+        load_table(&mut source, &mut target, &config, group, table, from, now)
+            .with_context(|| format!("Loading {table}"))?;
+        save_checkpoint(&state_path, &checkpoints, table, now)?;
+        println!("[{}/{}] Loaded {table}; checkpoint saved", index + 1, jobs.len());
+    }
+    Ok(())
+}
+
+fn load_table(source: &mut impl Connection, target: &mut impl Connection, config: &Config, group: &TableGroup, table: &str, from: Option<DateTime<Utc>>, to: DateTime<Utc>) -> Result<()> {
+    let source_table = format!("{}.[dbo].{}", quote_mssql(&config.databases.source.database), quote_mssql(table));
+    let where_sql = dynamic_where(group, from, to)?;
+    let projection_query = format!("SELECT TOP (0) * FROM {source_table}{where_sql}");
+    let mut schema_stmt = source.new_statement()?;
+    schema_stmt.set_sql_query(&projection_query)?;
+    let schema_reader = schema_stmt.execute()?;
+    let projection = source_projection(schema_reader.schema().as_ref());
+    drop(schema_reader);
+
+    let create_query = format!("SELECT TOP (0) {projection} FROM {source_table}{where_sql}");
+    let mut typed_stmt = source.new_statement()?;
+    typed_stmt.set_sql_query(&create_query)?;
+    let typed_reader = typed_stmt.execute()?;
+    let schema = typed_reader.schema();
+    drop(typed_reader);
+    let db = quote_ch(&config.databases.target.database);
+    execute_update(target, &create_table_sql(&db, &quote_ch(table), schema.as_ref())?)?;
+
+    let query = format!("SELECT {projection} FROM {source_table}{where_sql}");
+    let mut read_stmt = source.new_statement()?;
+    read_stmt.set_sql_query(&query)?;
+    let mut reader = read_stmt.execute()?;
+    let insert_sql = format!("INSERT INTO {db}.{} FORMAT ArrowStream", quote_ch(table));
+    let mut rows = 0usize;
+    while let Some(batch) = reader.next() {
+        let batch = batch?;
+        rows += batch.num_rows();
+        let mut insert = target.new_statement()?;
+        insert.set_sql_query(&insert_sql)?;
+        insert.bind(batch)?;
+        insert.execute_update()?;
+    }
+    println!("  appended {rows} rows");
+    Ok(())
+}
+
+fn dynamic_where(group: &TableGroup, from: Option<DateTime<Utc>>, to: DateTime<Utc>) -> Result<String> {
+    if let Some(column) = &group.date_column {
+        let start = from.context("date_column requires initial_from or a saved checkpoint")?;
+        Ok(format!(" WHERE {} >= CAST('{}' AS datetime2) AND {} < CAST('{}' AS datetime2)", quote_mssql(column), start.format("%Y-%m-%d %H:%M:%S"), quote_mssql(column), to.format("%Y-%m-%d %H:%M:%S")))
+    } else {
+        Ok(format!(" WHERE {}", group.where_clause.as_deref().unwrap_or("1=1")))
+    }
+}
+
+fn create_table_sql(database: &str, table: &str, schema: &Schema) -> Result<String> {
+    let columns = schema.fields().iter().map(|f| clickhouse_column(f.as_ref())).collect::<Result<Vec<_>>>()?;
+    if columns.is_empty() { bail!("Source table has no columns"); }
+    Ok(format!("CREATE TABLE IF NOT EXISTS {database}.{table} ({}) ENGINE = MergeTree ORDER BY tuple()", columns.join(", ")))
+}
+
+fn source_projection(schema: &Schema) -> String {
+    schema.fields().iter().map(|f| match f.data_type() {
+        DataType::Time32(_) | DataType::Time64(_) => format!("CONVERT(varchar(32), {}) AS {}", quote_mssql(f.name()), quote_mssql(f.name())),
+        _ => quote_mssql(f.name()),
+    }).collect::<Vec<_>>().join(", ")
+}
+
+fn clickhouse_column(field: &Field) -> Result<String> {
+    let mut ty = match field.data_type() {
+        DataType::Boolean => "Bool".into(), DataType::Int8 => "Int8".into(), DataType::Int16 => "Int16".into(),
+        DataType::Int32 => "Int32".into(), DataType::Int64 => "Int64".into(), DataType::UInt8 => "UInt8".into(),
+        DataType::UInt16 => "UInt16".into(), DataType::UInt32 => "UInt32".into(), DataType::UInt64 => "UInt64".into(),
+        DataType::Float16 | DataType::Float32 => "Float32".into(), DataType::Float64 => "Float64".into(),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_) => "String".into(),
+        DataType::Date32 | DataType::Date64 => "Date32".into(), DataType::Timestamp(_, _) => "DateTime64(6, 'UTC')".into(),
+        DataType::Decimal128(p, s) => format!("Decimal({p}, {s})"), other => bail!("Unsupported Arrow type for {:?}: {other:?}", field.name()),
+    };
+    if field.is_nullable() { ty = format!("Nullable({ty})"); }
+    Ok(format!("{} {ty}", quote_ch(field.name())))
+}
+
+fn execute_update(connection: &mut impl Connection, sql: &str) -> Result<()> { let mut s = connection.new_statement()?; s.set_sql_query(sql)?; s.execute_update()?; Ok(()) }
+fn quote_mssql(value: &str) -> String { format!("[{}]", value.replace(']', "]]")) }
+fn quote_ch(value: &str) -> String { format!("`{}`", value.replace('`', "``")) }
+
+fn mssql_uri(source: &SourceConfig) -> Result<String> {
+    let (host, port) = source.server.rsplit_once(',').and_then(|(h, p)| p.parse::<u16>().ok().map(|p| (h, p))).map_or((source.server.as_str(), None), |(h, p)| (h, Some(p)));
+    let authority = port.map_or_else(|| format!("mssql://{host}"), |p| format!("mssql://{host}:{p}"));
+    let mut uri = Url::parse(&authority)?; uri.set_username(&source.user).map_err(|_| anyhow::anyhow!("Invalid MSSQL user"))?; uri.set_password(Some(&source.password)).map_err(|_| anyhow::anyhow!("Invalid MSSQL password"))?; uri.query_pairs_mut().append_pair("database", &source.database); Ok(uri.into())
+}
+fn clickhouse_uri(target: &TargetConfig) -> Result<String> { Ok(Url::parse(&format!("http://{}:{}/", target.host, target.port))?.into()) }
+
+fn load_checkpoints(path: &str) -> Result<Checkpoints> { if !Path::new(path).exists() { return Ok(HashMap::new()); } Ok(serde_json::from_str(&fs::read_to_string(path)?)?) }
+fn save_checkpoint(path: &str, old: &Checkpoints, table: &str, now: DateTime<Utc>) -> Result<()> { let mut next = old.clone(); next.insert(table.into(), now.to_rfc3339()); if let Some(parent) = Path::new(path).parent() { fs::create_dir_all(parent)?; } fs::write(path, serde_json::to_string_pretty(&next)?)?; Ok(()) }
+fn expand_environment(raw: &str) -> Result<String> { let pattern = regex::Regex::new(r"\$\{([A-Z0-9_]+)\}")?; let mut out = raw.to_owned(); for c in pattern.captures_iter(raw) { out = out.replace(&c[0], &env::var(&c[1]).with_context(|| format!("Required environment variable {} is not set", &c[1]))?); } Ok(out) }

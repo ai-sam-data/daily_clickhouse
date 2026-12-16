@@ -1,0 +1,68 @@
+databases:
+  source:
+    server: "45.114.141.105,21443"
+    database: "EmamiOneApp"
+    user: "ankit_malik"
+    password: "${MSSQL_PASSWORD}"
+  target:
+    host: "172.236.185.118"
+    port: 8123
+    database: "Emami_OneApp_Migration"
+    user: "migration_user"
+    password: "${CLICKHOUSE_PASSWORD}"
+
+table_types:
+  - with_visit_date
+  - master
+  - with_create_date_and_update_date
+
+with_visit_date:
+  date_column: "VisitDate"
+  initial_from: "2026-01-01T00:00:00Z"
+  tables:
+    - T_StoreCoverage
+    - Mapping_JourneyPlan
+
+master:
+  where_clause: "1=1"
+  tables:
+    - Master_Store
+    - AspNetUsers
+    - Master_StoreType
+    - Master_StoreCategory
+    - Master_StoreClass
+    - Master_Channel
+    - Master_Chain
+    - Master_Designation
+    - Right_Master
+    - Master_NonWorkingReason
+    - Master_City
+    - Master_State
+    - Master_Region
+    - Master_SalesTerritoryLayerOne
+    - Master_SalesTerritoryLayerTwo
+    - Master_SalesTerritoryLayerThree
+    - Master_SalesTerritoryLayerFour
+    - Master_Country
+    - Master_Distributor
+    - Master_ShareOfShelfDefinition
+    - Master_VisibilityDefinition
+    - Master_Menu
+    - Master_Visibility
+    - Master_VisibilityReason
+    - Master_VisibilityQuestion
+    - Master_Category
+    - Master_SubCategory
+    - Master_Brand
+    - Master_SubBrand
+
+with_create_date_and_update_date:
+  date_column: "UpdateDate"
+  initial_from: "2026-01-01T00:00:00Z"
+  tables:
+    - T_StockSingleKPI
+    - T_ShareOfShelfChild
+    - T_ShareOfShelfHeader
+    - Mapping_StoreShareOfShelfTarget
+    - T_Visibility
+    - T_VisibilityImages
