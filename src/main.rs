@@ -1,6 +1,6 @@
 use std::{collections::{HashMap, HashSet}, env, fs, path::Path, time::Duration};
 
-use adbc_core::{options::{AdbcVersion, OptionDatabase}, Connection, LOAD_FLAG_DEFAULT};
+use adbc_core::{options::{AdbcVersion, OptionDatabase}, Connection, Driver, Statement, LOAD_FLAG_DEFAULT};
 use adbc_driver_manager::ManagedDriver;
 use anyhow::{bail, Context, Result};
 use arrow_schema::{DataType, Field, Schema};
