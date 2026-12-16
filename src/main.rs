@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use arrow_schema::{DataType, Field, Schema};
 use chrono::{DateTime, Utc};
 use indicatif::{ProgressBar, ProgressStyle};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 #[derive(Debug, Deserialize)]
@@ -41,17 +41,33 @@ struct TableGroup {
     initial_from: Option<String>,
 }
 
-type Checkpoints = HashMap<String, String>;
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct RunState {
+    #[serde(default = "default_status")]
+    status: String,
+    #[serde(default)]
+    started_at: Option<String>,
+    #[serde(default)]
+    completed_at: Option<String>,
+    #[serde(default)]
+    failed_table: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    checkpoints: HashMap<String, String>,
+}
+
+fn default_status() -> String { "never_run".into() }
 
 fn default_port() -> u16 { 8123 }
 
 fn main() -> Result<()> {
     let config_path = env::args().nth(1).unwrap_or_else(|| "config/pipeline.yml".into());
-    let state_path = env::var("DAILY_STATE_FILE").unwrap_or_else(|_| "state/checkpoints.json".into());
+    let state_path = env::var("DAILY_STATE_FILE").unwrap_or_else(|_| "src/run_state.toml".into());
     let raw = fs::read_to_string(&config_path).with_context(|| format!("Reading {config_path}"))?;
     let config: Config = serde_yaml::from_str(&expand_environment(&raw)?)
         .with_context(|| format!("Parsing {config_path}"))?;
-    let checkpoints = load_checkpoints(&state_path)?;
+    let mut state = load_state(&state_path)?;
 
     let mut seen = HashSet::new();
     let mut jobs = Vec::new();
@@ -64,6 +80,14 @@ fn main() -> Result<()> {
         }
     }
     if jobs.is_empty() { bail!("No tables configured in table_types"); }
+
+    let run_started = Utc::now();
+    state.status = "running".into();
+    state.started_at = Some(run_started.to_rfc3339());
+    state.completed_at = None;
+    state.failed_table = None;
+    state.error = None;
+    save_state(&state_path, &state)?;
 
     let mut source_driver = ManagedDriver::load_from_name("mssql", None, AdbcVersion::default(), LOAD_FLAG_DEFAULT, None)
         .context("Loading ADBC MSSQL driver; install it with `dbc install mssql`")?;
@@ -88,16 +112,25 @@ fn main() -> Result<()> {
         progress.enable_steady_tick(Duration::from_millis(100));
         progress.set_message(format!("[{}/{}] Loading {table} ({group_name})", index + 1, jobs.len()));
         let group = config.groups.get(group_name).unwrap();
-        let from = checkpoints.get(table)
+        let from = state.checkpoints.get(table)
             .map(|v| v.parse::<DateTime<Utc>>())
             .transpose()
             .with_context(|| format!("Invalid checkpoint for {table}"))?
             .or_else(|| group.initial_from.as_deref().and_then(|v| v.parse().ok()));
-        load_table(&mut source, &mut target, &config, group, table, from, now, &progress)
-            .with_context(|| format!("Loading {table}"))?;
-        save_checkpoint(&state_path, &checkpoints, table, now)?;
+        if let Err(error) = load_table(&mut source, &mut target, &config, group, table, from, now, &progress) {
+            state.status = "failed".into();
+            state.failed_table = Some(table.clone());
+            state.error = Some(format!("{error:#}"));
+            save_state(&state_path, &state)?;
+            return Err(error).with_context(|| format!("Loading {table}"));
+        }
+        state.checkpoints.insert(table.clone(), now.to_rfc3339());
+        save_state(&state_path, &state)?;
         progress.finish_with_message(format!("[OK] {table}: checkpoint saved"));
     }
+    state.status = "completed".into();
+    state.completed_at = Some(Utc::now().to_rfc3339());
+    save_state(&state_path, &state)?;
     Ok(())
 }
 
@@ -186,6 +219,6 @@ fn mssql_uri(source: &SourceConfig) -> Result<String> {
 }
 fn clickhouse_uri(target: &TargetConfig) -> Result<String> { Ok(Url::parse(&format!("http://{}:{}/", target.host, target.port))?.into()) }
 
-fn load_checkpoints(path: &str) -> Result<Checkpoints> { if !Path::new(path).exists() { return Ok(HashMap::new()); } Ok(serde_json::from_str(&fs::read_to_string(path)?)?) }
-fn save_checkpoint(path: &str, old: &Checkpoints, table: &str, now: DateTime<Utc>) -> Result<()> { let mut next = old.clone(); next.insert(table.into(), now.to_rfc3339()); if let Some(parent) = Path::new(path).parent() { fs::create_dir_all(parent)?; } fs::write(path, serde_json::to_string_pretty(&next)?)?; Ok(()) }
+fn load_state(path: &str) -> Result<RunState> { if !Path::new(path).exists() { return Ok(RunState::default()); } Ok(toml::from_str(&fs::read_to_string(path)?)?) }
+fn save_state(path: &str, state: &RunState) -> Result<()> { if let Some(parent) = Path::new(path).parent() { fs::create_dir_all(parent)?; } fs::write(path, toml::to_string_pretty(state)?)?; Ok(()) }
 fn expand_environment(raw: &str) -> Result<String> { let pattern = regex::Regex::new(r"\$\{([A-Z0-9_]+)\}")?; let mut out = raw.to_owned(); for c in pattern.captures_iter(raw) { out = out.replace(&c[0], &env::var(&c[1]).with_context(|| format!("Required environment variable {} is not set", &c[1]))?); } Ok(out) }

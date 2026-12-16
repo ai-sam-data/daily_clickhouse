@@ -1,3 +1,4 @@
 /target/
 /state/
 /config/pipeline.yml
+/src/run_state.toml

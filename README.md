@@ -19,7 +19,7 @@ The connection hosts, databases, and users are already in the example configurat
 The dependencies can be added to a fresh project with:
 
 ```powershell
-cargo add adbc_core adbc_driver_manager anyhow arrow-array arrow-schema chrono indicatif regex serde serde_json serde_yaml url uuid
+cargo add adbc_core adbc_driver_manager anyhow arrow-array arrow-schema chrono indicatif regex serde serde_yaml toml url
 ```
 
 ## Run
@@ -28,7 +28,7 @@ cargo add adbc_core adbc_driver_manager anyhow arrow-array arrow-schema chrono i
 cargo run --release -- config\pipeline.yml
 ```
 
-The default checkpoint file is `state\checkpoints.json`; set `DAILY_STATE_FILE` to place it elsewhere. Each configured target table is created with `CREATE TABLE IF NOT EXISTS`, and each Arrow batch is appended with `INSERT ... FORMAT ArrowStream`.
+The default run-state file is `src\run_state.toml`; set `DAILY_STATE_FILE` to place it elsewhere. It records `running`, `completed`, or `failed`, timestamps, the failed table and error, plus each table's last successful checkpoint. Each configured target table is created with `CREATE TABLE IF NOT EXISTS`, and each Arrow batch is appended with `INSERT ... FORMAT ArrowStream`.
 
 While a table is running, the terminal shows a small spinner and the number of rows appended so far. It changes to `[OK]` only after the checkpoint is saved.
 
