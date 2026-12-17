@@ -1,6 +1,7 @@
 /target/
 /state/
 /config/pipeline.yml
+/config/db_connection.yml
 /src/run_state.toml
 /src/run_report.toml
 /src/run_history.toml

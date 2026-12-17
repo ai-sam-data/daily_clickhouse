@@ -1,0 +1,12 @@
+databases:
+  source:
+    server: "45.114.141.105,21443"
+    database: "EmamiOneApp"
+    user: "ankit_malik"
+    password: "${MSSQL_PASSWORD}"
+  target:
+    host: "172.236.185.118"
+    port: 8123
+    database: "Emami_OneApp_Migration"
+    user: "migration_user"
+    password: "${CLICKHOUSE_PASSWORD}"

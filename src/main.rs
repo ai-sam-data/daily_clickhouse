@@ -121,11 +121,23 @@ fn default_month_sleep_seconds() -> u64 { 5 }
 
 fn main() -> Result<()> {
     let config_path = env::args().nth(1).unwrap_or_else(|| "config/pipeline.yml".into());
+    let connection_path = env::var("DAILY_CONNECTION_FILE").unwrap_or_else(|_| "config/db_connection.yml".into());
     let state_path = env::var("DAILY_STATE_FILE").unwrap_or_else(|_| "src/run_state.toml".into());
     let report_path = env::var("DAILY_REPORT_FILE").unwrap_or_else(|_| "src/run_report.toml".into());
     let history_path = env::var("DAILY_HISTORY_FILE").unwrap_or_else(|_| "src/run_history.toml".into());
     let raw = fs::read_to_string(&config_path).with_context(|| format!("Reading {config_path}"))?;
-    let config: Config = serde_yaml::from_str(&expand_environment(&raw)?)
+    let mut pipeline_yaml: serde_yaml::Value = serde_yaml::from_str(&expand_environment(&raw)?)
+        .with_context(|| format!("Parsing {config_path}"))?;
+    if Path::new(&connection_path).exists() {
+        let connection_raw = fs::read_to_string(&connection_path)
+            .with_context(|| format!("Reading {connection_path}"))?;
+        let connection_yaml: serde_yaml::Value = serde_yaml::from_str(&expand_environment(&connection_raw)?)
+            .with_context(|| format!("Parsing {connection_path}"))?;
+        if let Some(databases) = connection_yaml.get("databases") {
+            pipeline_yaml["databases"] = databases.clone();
+        }
+    }
+    let config: Config = serde_yaml::from_value(pipeline_yaml)
         .with_context(|| format!("Parsing {config_path}"))?;
     let mut state = load_state(&state_path)?;
     let configured_full_load_from = config.full_load_from

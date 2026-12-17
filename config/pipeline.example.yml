@@ -1,16 +1,3 @@
-databases:
-  source:
-    server: "45.114.141.105,21443"
-    database: "EmamiOneApp"
-    user: "ankit_malik"
-    password: "${MSSQL_PASSWORD}"
-  target:
-    host: "172.236.185.118"
-    port: 8123
-    database: "Emami_OneApp_Migration"
-    user: "migration_user"
-    password: "${CLICKHOUSE_PASSWORD}"
-
 # false = use each table's saved checkpoint.
 # true = ignore checkpoints and reload date-based tables from full_load_from.
 full_load: false
@@ -18,9 +5,9 @@ full_load_from: "2026-01-01T00:00:00Z" # YYYY-MM-DDTHH:MM:SSZ, UTC
 month_sleep_seconds: 5 # pause and reconnect MSSQL between monthly windows
 
 table_types:
+  - with_create_date_and_update_date
   - with_visit_date
   - master
-  - with_create_date_and_update_date
 
 with_visit_date:
   date_column: "VisitDate"
@@ -62,6 +49,7 @@ master:
     - Master_SubCategory
     - Master_Brand
     - Master_SubBrand
+    - Master_Display
 
 with_create_date_and_update_date:
   date_column: "UpdateDate"
@@ -73,3 +61,4 @@ with_create_date_and_update_date:
     - Mapping_StoreShareOfShelfTarget
     - T_Visibility
     - T_VisibilityImages
+    - T_AdditionalVisibility

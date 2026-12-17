@@ -10,11 +10,12 @@ Install Rust and the ADBC driver manager (`dbc`), then install the drivers:
 dbc install mssql
 dbc install clickhouse
 Copy-Item config\pipeline.example.yml config\pipeline.yml
+Copy-Item config\db_connection.example.yml config\db_connection.yml
 $env:MSSQL_PASSWORD = "<SQL Server password>"
 $env:CLICKHOUSE_PASSWORD = "<ClickHouse password>"
 ```
 
-The connection hosts, databases, and users are already in the example configuration. Passwords stay outside Git through environment variables.
+Table groups and loading settings live in `config\pipeline.yml`. MSSQL and ClickHouse hosts, databases, users, and passwords live separately in `config\db_connection.yml`; passwords stay outside Git through environment variables. Set `DAILY_CONNECTION_FILE` if the connection file has another path. For backward compatibility, a combined `databases` section in `pipeline.yml` is used when the separate file does not exist.
 
 The dependencies can be added to a fresh project with:
 
