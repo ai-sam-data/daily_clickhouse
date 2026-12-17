@@ -66,9 +66,17 @@ struct RunState {
     error: Option<String>,
     #[serde(default)]
     checkpoints: HashMap<String, String>,
+    #[serde(default)]
+    source_server: Option<String>,
+    #[serde(default)]
+    source_database: Option<String>,
+    #[serde(default)]
+    target_server: Option<String>,
+    #[serde(default)]
+    target_database: Option<String>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct RunReport {
     #[serde(default = "default_status")]
     status: String,
@@ -92,6 +100,12 @@ struct RunReport {
     target_database: String,
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct RunHistory {
+    #[serde(default)]
+    runs: Vec<RunReport>,
+}
+
 fn default_status() -> String { "never_run".into() }
 
 fn default_port() -> u16 { 8123 }
@@ -100,10 +114,22 @@ fn main() -> Result<()> {
     let config_path = env::args().nth(1).unwrap_or_else(|| "config/pipeline.yml".into());
     let state_path = env::var("DAILY_STATE_FILE").unwrap_or_else(|_| "src/run_state.toml".into());
     let report_path = env::var("DAILY_REPORT_FILE").unwrap_or_else(|_| "src/run_report.toml".into());
+    let history_path = env::var("DAILY_HISTORY_FILE").unwrap_or_else(|_| "src/run_history.toml".into());
     let raw = fs::read_to_string(&config_path).with_context(|| format!("Reading {config_path}"))?;
     let config: Config = serde_yaml::from_str(&expand_environment(&raw)?)
         .with_context(|| format!("Parsing {config_path}"))?;
     let mut state = load_state(&state_path)?;
+    let source_server = config.databases.source.server.clone();
+    let source_database = config.databases.source.database.clone();
+    let target_server = format!("{}:{}", config.databases.target.host, config.databases.target.port);
+    let target_database = config.databases.target.database.clone();
+    let database_changed = state.source_server.as_deref() != Some(source_server.as_str())
+        || state.source_database.as_deref() != Some(source_database.as_str())
+        || state.target_server.as_deref() != Some(target_server.as_str())
+        || state.target_database.as_deref() != Some(target_database.as_str());
+    if database_changed {
+        state.checkpoints.clear();
+    }
 
     let mut seen = HashSet::new();
     let mut jobs = Vec::new();
@@ -125,6 +151,10 @@ fn main() -> Result<()> {
     state.completed_at = None;
     state.failed_table = None;
     state.error = None;
+    state.source_server = Some(source_server.clone());
+    state.source_database = Some(source_database.clone());
+    state.target_server = Some(target_server.clone());
+    state.target_database = Some(target_database.clone());
     save_state(&state_path, &state)?;
     let mut report = RunReport {
         status: "running".into(),
@@ -135,10 +165,10 @@ fn main() -> Result<()> {
         run_cutoff: Some(run_cutoff.to_rfc3339()),
         failed_table: None,
         error: None,
-        source_server: config.databases.source.server.clone(),
-        source_database: config.databases.source.database.clone(),
-        target_server: format!("{}:{}", config.databases.target.host, config.databases.target.port),
-        target_database: config.databases.target.database.clone(),
+        source_server,
+        source_database,
+        target_server,
+        target_database,
     };
     save_report(&report_path, &report)?;
 
@@ -183,6 +213,7 @@ fn main() -> Result<()> {
             report.failed_table = Some(table.clone());
             report.error = Some(format!("{error:#}"));
             save_report(&report_path, &report)?;
+            append_history(&history_path, &report)?;
             return Err(error).with_context(|| format!("Loading {table}"));
         }
         state.checkpoints.insert(table.clone(), now.to_rfc3339());
@@ -198,6 +229,7 @@ fn main() -> Result<()> {
     report.duration_seconds = Some(duration_seconds);
     report.duration_minutes = Some(duration_seconds / 60.0);
     save_report(&report_path, &report)?;
+    append_history(&history_path, &report)?;
     Ok(())
 }
 
@@ -300,4 +332,5 @@ fn clickhouse_uri(target: &TargetConfig) -> Result<String> { Ok(Url::parse(&form
 fn load_state(path: &str) -> Result<RunState> { if !Path::new(path).exists() { return Ok(RunState::default()); } Ok(toml::from_str(&fs::read_to_string(path)?)?) }
 fn save_state(path: &str, state: &RunState) -> Result<()> { if let Some(parent) = Path::new(path).parent() { fs::create_dir_all(parent)?; } fs::write(path, toml::to_string_pretty(state)?)?; Ok(()) }
 fn save_report(path: &str, report: &RunReport) -> Result<()> { if let Some(parent) = Path::new(path).parent() { fs::create_dir_all(parent)?; } fs::write(path, toml::to_string_pretty(report)?)?; Ok(()) }
+fn append_history(path: &str, report: &RunReport) -> Result<()> { let mut history = if Path::new(path).exists() { toml::from_str(&fs::read_to_string(path)?)? } else { RunHistory::default() }; history.runs.push(report.clone()); if let Some(parent) = Path::new(path).parent() { fs::create_dir_all(parent)?; } fs::write(path, toml::to_string_pretty(&history)?)?; Ok(()) }
 fn expand_environment(raw: &str) -> Result<String> { let pattern = regex::Regex::new(r"\$\{([A-Z0-9_]+)\}")?; let mut out = raw.to_owned(); for c in pattern.captures_iter(raw) { out = out.replace(&c[0], &env::var(&c[1]).with_context(|| format!("Required environment variable {} is not set", &c[1]))?); } Ok(out) }
