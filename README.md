@@ -28,7 +28,7 @@ cargo add adbc_core adbc_driver_manager anyhow arrow-array arrow-schema chrono i
 cargo run --release -- config\pipeline.yml
 ```
 
-The default run-state file is `src\run_state.toml`; set `DAILY_STATE_FILE` to place it elsewhere. It records `running`, `completed`, or `failed`, timestamps, the failed table and error, plus each table's last successful checkpoint. Date-based groups append each Arrow batch with `INSERT ... FORMAT ArrowStream`. The `master` group uses `mode: replace`: it loads a temporary table, then drops and renames it into place only after the full load succeeds.
+The default run-state file is `src\run_state.toml`; set `DAILY_STATE_FILE` to place it elsewhere. It records `running`, `completed`, or `failed`, timestamps, the failed table and error, plus each table's last successful checkpoint. A separate `src\run_report.toml` file records total duration, run cutoff, status, and source/target server and database names; set `DAILY_REPORT_FILE` to move it. Date-based groups append each Arrow batch with `INSERT ... FORMAT ArrowStream`. The `master` group uses `mode: replace`: it loads a temporary table, then drops and renames it into place only after the full load succeeds.
 
 While a table is running, the terminal shows a small spinner and the number of rows appended so far. It changes to `[OK]` only after the checkpoint is saved.
 

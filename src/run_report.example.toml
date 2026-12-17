@@ -1,0 +1,11 @@
+status = "never_run"
+started_at = ""
+completed_at = ""
+duration_seconds = 0.0
+run_cutoff = ""
+failed_table = ""
+error = ""
+source_server = ""
+source_database = ""
+target_server = ""
+target_database = ""

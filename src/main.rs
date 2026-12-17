@@ -1,4 +1,4 @@
-use std::{collections::{HashMap, HashSet}, env, fs, path::Path, time::Duration};
+use std::{collections::{HashMap, HashSet}, env, fs, path::Path, time::{Duration, Instant}};
 
 use adbc_core::{options::{AdbcVersion, OptionDatabase}, Connection, Database, Driver, Statement, LOAD_FLAG_DEFAULT};
 use adbc_driver_manager::ManagedDriver;
@@ -68,6 +68,28 @@ struct RunState {
     checkpoints: HashMap<String, String>,
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct RunReport {
+    #[serde(default = "default_status")]
+    status: String,
+    #[serde(default)]
+    started_at: Option<String>,
+    #[serde(default)]
+    completed_at: Option<String>,
+    #[serde(default)]
+    duration_seconds: Option<f64>,
+    #[serde(default)]
+    run_cutoff: Option<String>,
+    #[serde(default)]
+    failed_table: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    source_server: String,
+    source_database: String,
+    target_server: String,
+    target_database: String,
+}
+
 fn default_status() -> String { "never_run".into() }
 
 fn default_port() -> u16 { 8123 }
@@ -75,6 +97,7 @@ fn default_port() -> u16 { 8123 }
 fn main() -> Result<()> {
     let config_path = env::args().nth(1).unwrap_or_else(|| "config/pipeline.yml".into());
     let state_path = env::var("DAILY_STATE_FILE").unwrap_or_else(|_| "src/run_state.toml".into());
+    let report_path = env::var("DAILY_REPORT_FILE").unwrap_or_else(|_| "src/run_report.toml".into());
     let raw = fs::read_to_string(&config_path).with_context(|| format!("Reading {config_path}"))?;
     let config: Config = serde_yaml::from_str(&expand_environment(&raw)?)
         .with_context(|| format!("Parsing {config_path}"))?;
@@ -93,12 +116,28 @@ fn main() -> Result<()> {
     if jobs.is_empty() { bail!("No tables configured in table_types"); }
 
     let run_started = Utc::now();
+    let run_timer = Instant::now();
+    let run_cutoff = Utc::now();
     state.status = "running".into();
     state.started_at = Some(run_started.to_rfc3339());
     state.completed_at = None;
     state.failed_table = None;
     state.error = None;
     save_state(&state_path, &state)?;
+    let mut report = RunReport {
+        status: "running".into(),
+        started_at: Some(run_started.to_rfc3339()),
+        completed_at: None,
+        duration_seconds: None,
+        run_cutoff: Some(run_cutoff.to_rfc3339()),
+        failed_table: None,
+        error: None,
+        source_server: config.databases.source.server.clone(),
+        source_database: config.databases.source.database.clone(),
+        target_server: format!("{}:{}", config.databases.target.host, config.databases.target.port),
+        target_database: config.databases.target.database.clone(),
+    };
+    save_report(&report_path, &report)?;
 
     let mut source_driver = ManagedDriver::load_from_name("mssql", None, AdbcVersion::default(), LOAD_FLAG_DEFAULT, None)
         .context("Loading ADBC MSSQL driver; install it with `dbc install mssql`")?;
@@ -116,7 +155,7 @@ fn main() -> Result<()> {
     let db = quote_ch(&config.databases.target.database);
     execute_update(&mut target, &format!("CREATE DATABASE IF NOT EXISTS {db}"))?;
 
-    let now = Utc::now();
+    let now = run_cutoff;
     for (index, (group_name, table)) in jobs.iter().enumerate() {
         let progress = ProgressBar::new_spinner();
         progress.set_style(ProgressStyle::with_template("{spinner:.cyan} {msg}")?);
@@ -133,6 +172,12 @@ fn main() -> Result<()> {
             state.failed_table = Some(table.clone());
             state.error = Some(format!("{error:#}"));
             save_state(&state_path, &state)?;
+            report.status = "failed".into();
+            report.completed_at = Some(Utc::now().to_rfc3339());
+            report.duration_seconds = Some(run_timer.elapsed().as_secs_f64());
+            report.failed_table = Some(table.clone());
+            report.error = Some(format!("{error:#}"));
+            save_report(&report_path, &report)?;
             return Err(error).with_context(|| format!("Loading {table}"));
         }
         state.checkpoints.insert(table.clone(), now.to_rfc3339());
@@ -142,6 +187,10 @@ fn main() -> Result<()> {
     state.status = "completed".into();
     state.completed_at = Some(Utc::now().to_rfc3339());
     save_state(&state_path, &state)?;
+    report.status = "completed".into();
+    report.completed_at = Some(Utc::now().to_rfc3339());
+    report.duration_seconds = Some(run_timer.elapsed().as_secs_f64());
+    save_report(&report_path, &report)?;
     Ok(())
 }
 
@@ -243,4 +292,5 @@ fn clickhouse_uri(target: &TargetConfig) -> Result<String> { Ok(Url::parse(&form
 
 fn load_state(path: &str) -> Result<RunState> { if !Path::new(path).exists() { return Ok(RunState::default()); } Ok(toml::from_str(&fs::read_to_string(path)?)?) }
 fn save_state(path: &str, state: &RunState) -> Result<()> { if let Some(parent) = Path::new(path).parent() { fs::create_dir_all(parent)?; } fs::write(path, toml::to_string_pretty(state)?)?; Ok(()) }
+fn save_report(path: &str, report: &RunReport) -> Result<()> { if let Some(parent) = Path::new(path).parent() { fs::create_dir_all(parent)?; } fs::write(path, toml::to_string_pretty(report)?)?; Ok(()) }
 fn expand_environment(raw: &str) -> Result<String> { let pattern = regex::Regex::new(r"\$\{([A-Z0-9_]+)\}")?; let mut out = raw.to_owned(); for c in pattern.captures_iter(raw) { out = out.replace(&c[0], &env::var(&c[1]).with_context(|| format!("Required environment variable {} is not set", &c[1]))?); } Ok(out) }

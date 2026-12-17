@@ -2,3 +2,4 @@
 /state/
 /config/pipeline.yml
 /src/run_state.toml
+/src/run_report.toml
