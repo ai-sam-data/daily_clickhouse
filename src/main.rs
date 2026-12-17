@@ -1,10 +1,10 @@
-use std::{collections::{HashMap, HashSet}, env, fs, path::Path, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, env, fs, path::Path, thread, time::{Duration, Instant}};
 
 use adbc_core::{options::{AdbcVersion, OptionDatabase}, Connection, Database, Driver, Statement, LOAD_FLAG_DEFAULT};
 use adbc_driver_manager::ManagedDriver;
 use anyhow::{bail, Context, Result};
 use arrow_schema::{DataType, Field, Schema};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, TimeZone, Utc};
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -17,6 +17,8 @@ struct Config {
     full_load: bool,
     #[serde(default)]
     full_load_from: Option<String>,
+    #[serde(default = "default_month_sleep_seconds")]
+    month_sleep_seconds: u64,
     table_types: Vec<String>,
     #[serde(flatten)]
     groups: HashMap<String, TableGroup>,
@@ -115,6 +117,7 @@ struct RunHistory {
 fn default_status() -> String { "never_run".into() }
 
 fn default_port() -> u16 { 8123 }
+fn default_month_sleep_seconds() -> u64 { 5 }
 
 fn main() -> Result<()> {
     let config_path = env::args().nth(1).unwrap_or_else(|| "config/pipeline.yml".into());
@@ -153,6 +156,7 @@ fn main() -> Result<()> {
         }
     }
     if jobs.is_empty() { bail!("No tables configured in table_types"); }
+    jobs.sort_by_key(|(group_name, _)| config.groups[group_name].date_column.is_none());
 
     let run_started = Utc::now();
     let run_timer = Instant::now();
@@ -188,8 +192,6 @@ fn main() -> Result<()> {
     let mut source_driver = ManagedDriver::load_from_name("mssql", None, AdbcVersion::default(), LOAD_FLAG_DEFAULT, None)
         .context("Loading ADBC MSSQL driver; install it with `dbc install mssql`")?;
     let source_db = source_driver.new_database_with_opts([(OptionDatabase::Uri, mssql_uri(&config.databases.source)?.into())])?;
-    let mut source = source_db.new_connection()?;
-
     let mut target_driver = ManagedDriver::load_from_name("clickhouse", None, AdbcVersion::default(), LOAD_FLAG_DEFAULT, None)
         .context("Loading ADBC ClickHouse driver; install it with `dbc install clickhouse`")?;
     let target_db = target_driver.new_database_with_opts([
@@ -217,25 +219,43 @@ fn main() -> Result<()> {
                 .with_context(|| format!("Invalid checkpoint for {table}"))?
                 .or_else(|| group.initial_from.as_deref().and_then(|v| v.parse().ok()))
         };
-        if let Err(error) = load_table(&mut source, &mut target, &config, group, table, from, now, &progress) {
-            state.status = "failed".into();
-            state.failed_table = Some(table.clone());
-            state.error = Some(format!("{error:#}"));
+        let windows: Vec<(Option<DateTime<Utc>>, DateTime<Utc>)> = if group.date_column.is_some() {
+            month_windows(from.context("date-based group requires a start date")?, now)
+                .into_iter()
+                .map(|(start, end)| (Some(start), end))
+                .collect()
+        } else {
+            vec![(None, now)]
+        };
+        for (window_from, window_to) in windows {
+            let window_label = match window_from {
+                Some(start) => format!("{} to {}", start.format("%Y-%m-%d %H:%M:%S UTC"), window_to.format("%Y-%m-%d %H:%M:%S UTC")),
+                None => format!("full table through {}", window_to.format("%Y-%m-%d %H:%M:%S UTC")),
+            };
+            progress.set_message(format!("[{}/{}] Loading {table}: {window_label}", index + 1, jobs.len()));
+            let mut source = source_db.new_connection()?;
+            if let Err(error) = load_table(&mut source, &mut target, &config, group, table, window_from, window_to, &progress) {
+                state.status = "failed".into();
+                state.failed_table = Some(format!("{table} [{window_label}]"));
+                state.error = Some(format!("{error:#}"));
+                save_state(&state_path, &state)?;
+                report.status = "failed".into();
+                report.completed_at = Some(Utc::now().to_rfc3339());
+                let duration_seconds = run_timer.elapsed().as_secs_f64();
+                report.duration_seconds = Some(duration_seconds);
+                report.duration_minutes = Some(duration_seconds / 60.0);
+                report.failed_table = Some(format!("{table} [{window_label}]"));
+                report.error = Some(format!("{error:#}"));
+                save_report(&report_path, &report)?;
+                append_history(&history_path, &report)?;
+                return Err(error).with_context(|| format!("Loading {table} for {window_label}"));
+            }
+            state.checkpoints.insert(table.clone(), window_to.to_rfc3339());
             save_state(&state_path, &state)?;
-            report.status = "failed".into();
-            report.completed_at = Some(Utc::now().to_rfc3339());
-            let duration_seconds = run_timer.elapsed().as_secs_f64();
-            report.duration_seconds = Some(duration_seconds);
-            report.duration_minutes = Some(duration_seconds / 60.0);
-            report.failed_table = Some(table.clone());
-            report.error = Some(format!("{error:#}"));
-            save_report(&report_path, &report)?;
-            append_history(&history_path, &report)?;
-            return Err(error).with_context(|| format!("Loading {table}"));
+            progress.println(format!("[OK] {table}: {window_label} checkpoint saved"));
+            if window_to < now { thread::sleep(Duration::from_secs(config.month_sleep_seconds)); }
         }
-        state.checkpoints.insert(table.clone(), now.to_rfc3339());
-        save_state(&state_path, &state)?;
-        progress.finish_with_message(format!("[OK] {table}: checkpoint saved"));
+        progress.finish_with_message(format!("[OK] {table}: complete"));
     }
     state.status = "completed".into();
     state.completed_at = Some(Utc::now().to_rfc3339());
@@ -267,36 +287,64 @@ fn load_table(source: &mut impl Connection, target: &mut impl Connection, config
     let schema = typed_reader.schema();
     drop(typed_reader);
     let db = quote_ch(&config.databases.target.database);
-    let destination = match group.mode {
-        LoadMode::Append => quote_ch(table),
-        LoadMode::Replace => quote_ch(&format!("__daily_stage_{}_{}", table, Uuid::new_v4().simple())),
-    };
-    execute_update(target, &create_table_sql(&db, &destination, schema.as_ref())?)?;
+    let target_table = quote_ch(table);
+    let stage_table = quote_ch(&format!("__daily_stage_{}_{}", table, Uuid::new_v4().simple()));
+    if matches!(group.mode, LoadMode::Append) {
+        execute_update(target, &create_table_sql(&db, &target_table, schema.as_ref())?)?;
+    }
+    execute_update(target, &create_table_sql(&db, &stage_table, schema.as_ref())?)?;
 
     let query = format!("SELECT {projection} FROM {source_table}{where_sql}");
     let mut read_stmt = source.new_statement()?;
     read_stmt.set_sql_query(&query)?;
     let mut reader = read_stmt.execute()?;
-    let insert_sql = format!("INSERT INTO {db}.{destination} FORMAT ArrowStream");
+    let insert_sql = format!("INSERT INTO {db}.{stage_table} FORMAT ArrowStream");
     let mut rows = 0usize;
     while let Some(batch) = reader.next() {
-        let batch = batch?;
+        let batch = match batch {
+            Ok(batch) => batch,
+            Err(error) => {
+                let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+                return Err(error.into());
+            }
+        };
         rows += batch.num_rows();
         progress.set_message(format!("Appending {table}: {rows} rows"));
         let mut insert = target.new_statement()?;
         insert.set_sql_query(&insert_sql)?;
         insert.bind(batch)?;
-        insert.execute_update()?;
+        if let Err(error) = insert.execute_update() {
+            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+            return Err(error.into());
+        }
     }
     if matches!(group.mode, LoadMode::Replace) {
-        let target_table = quote_ch(table);
         execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{target_table}"))?;
-        execute_update(target, &format!("RENAME TABLE {db}.{destination} TO {db}.{target_table}"))?;
+        execute_update(target, &format!("RENAME TABLE {db}.{stage_table} TO {db}.{target_table}"))?;
         println!("  replaced {table} with {rows} rows");
     } else {
+        execute_update(target, &format!("INSERT INTO {db}.{target_table} SELECT * FROM {db}.{stage_table}"))?;
+        execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"))?;
         println!("  appended {rows} rows");
     }
     Ok(())
+}
+
+fn month_windows(start: DateTime<Utc>, cutoff: DateTime<Utc>) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let mut windows = Vec::new();
+    let mut cursor = start;
+    while cursor < cutoff {
+        let next_month = next_month_boundary(cursor);
+        let end = next_month.min(cutoff);
+        windows.push((cursor, end));
+        cursor = end;
+    }
+    windows
+}
+
+fn next_month_boundary(value: DateTime<Utc>) -> DateTime<Utc> {
+    let (year, month) = if value.month() == 12 { (value.year() + 1, 1) } else { (value.year(), value.month() + 1) };
+    Utc.with_ymd_and_hms(year, month, 1, 0, 0, 0).single().expect("valid month boundary")
 }
 
 fn dynamic_where(group: &TableGroup, from: Option<DateTime<Utc>>, to: DateTime<Utc>) -> Result<String> {

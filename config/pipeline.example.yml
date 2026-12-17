@@ -15,6 +15,7 @@ databases:
 # true = ignore checkpoints and reload date-based tables from full_load_from.
 full_load: false
 full_load_from: "2026-01-01T00:00:00Z" # YYYY-MM-DDTHH:MM:SSZ, UTC
+month_sleep_seconds: 5 # pause and reconnect MSSQL between monthly windows
 
 table_types:
   - with_visit_date

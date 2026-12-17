@@ -32,6 +32,8 @@ The default run-state file is `src\run_state.toml`; set `DAILY_STATE_FILE` to pl
 
 Set `full_load: false` for normal checkpoint-based operation. Set it temporarily to `true` to ignore saved checkpoints and read date-based tables from `full_load_from` through the fixed UTC run cutoff. Use the clear ISO-8601 format `YYYY-MM-DDTHH:MM:SSZ`, for example `2026-01-01T00:00:00Z`, then set it back to `false` after the backfill.
 
+Date-based tables are processed in monthly windows. Each completed month is staged in ClickHouse, published only after the source stream finishes, checkpointed independently, then followed by a five-second pause and a fresh MSSQL connection. Change `month_sleep_seconds` if the source server needs a longer pause. Master tables are processed after the date-based tables and remain full replacements.
+
 While a table is running, the terminal shows a small spinner and the number of rows appended so far. It changes to `[OK]` only after the checkpoint is saved.
 
 Date groups use `VisitDate` or `UpdateDate` and the configured `initial_from` on their first run. Later runs use the saved timestamp through the current UTC time. The `master` group has no date column, follows its configured `1=1` clause, and replaces its ClickHouse tables on every run.
