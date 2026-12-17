@@ -132,6 +132,14 @@ impl From<anyhow::Error> for LoadError {
     fn from(error: anyhow::Error) -> Self { Self::before_publish(error) }
 }
 
+impl From<adbc_core::error::Error> for LoadError {
+    fn from(error: adbc_core::error::Error) -> Self { Self::before_publish(error.into()) }
+}
+
+impl From<arrow_array::error::ArrowError> for LoadError {
+    fn from(error: arrow_array::error::ArrowError) -> Self { Self::before_publish(error.into()) }
+}
+
 fn default_status() -> String { "never_run".into() }
 
 fn default_port() -> u16 { 8123 }
