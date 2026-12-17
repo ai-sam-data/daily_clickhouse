@@ -13,6 +13,10 @@ use uuid::Uuid;
 #[derive(Debug, Deserialize)]
 struct Config {
     databases: Databases,
+    #[serde(default)]
+    full_load: bool,
+    #[serde(default)]
+    full_load_from: Option<String>,
     table_types: Vec<String>,
     #[serde(flatten)]
     groups: HashMap<String, TableGroup>,
@@ -98,6 +102,8 @@ struct RunReport {
     source_database: String,
     target_server: String,
     target_database: String,
+    full_load: bool,
+    full_load_from: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -119,6 +125,11 @@ fn main() -> Result<()> {
     let config: Config = serde_yaml::from_str(&expand_environment(&raw)?)
         .with_context(|| format!("Parsing {config_path}"))?;
     let mut state = load_state(&state_path)?;
+    let configured_full_load_from = config.full_load_from
+        .as_deref()
+        .unwrap_or("2026-01-01T00:00:00Z")
+        .parse::<DateTime<Utc>>()
+        .with_context(|| "full_load_from must use ISO-8601 UTC format, for example 2026-01-01T00:00:00Z")?;
     let source_server = config.databases.source.server.clone();
     let source_database = config.databases.source.database.clone();
     let target_server = format!("{}:{}", config.databases.target.host, config.databases.target.port);
@@ -169,6 +180,8 @@ fn main() -> Result<()> {
         source_database,
         target_server,
         target_database,
+        full_load: config.full_load,
+        full_load_from: Some(configured_full_load_from.to_rfc3339()),
     };
     save_report(&report_path, &report)?;
 
@@ -195,11 +208,15 @@ fn main() -> Result<()> {
         progress.enable_steady_tick(Duration::from_millis(100));
         progress.set_message(format!("[{}/{}] Loading {table} ({group_name})", index + 1, jobs.len()));
         let group = config.groups.get(group_name).unwrap();
-        let from = state.checkpoints.get(table)
-            .map(|v| v.parse::<DateTime<Utc>>())
-            .transpose()
-            .with_context(|| format!("Invalid checkpoint for {table}"))?
-            .or_else(|| group.initial_from.as_deref().and_then(|v| v.parse().ok()));
+        let from = if config.full_load {
+            Some(configured_full_load_from)
+        } else {
+            state.checkpoints.get(table)
+                .map(|v| v.parse::<DateTime<Utc>>())
+                .transpose()
+                .with_context(|| format!("Invalid checkpoint for {table}"))?
+                .or_else(|| group.initial_from.as_deref().and_then(|v| v.parse().ok()))
+        };
         if let Err(error) = load_table(&mut source, &mut target, &config, group, table, from, now, &progress) {
             state.status = "failed".into();
             state.failed_table = Some(table.clone());

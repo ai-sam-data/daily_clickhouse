@@ -30,6 +30,8 @@ cargo run --release -- config\pipeline.yml
 
 The default run-state file is `src\run_state.toml`; set `DAILY_STATE_FILE` to place it elsewhere. It records `running`, `completed`, or `failed`, timestamps, the failed table and error, source/target identity, plus each table's last successful checkpoint. If the source or target server/database changes, old checkpoints are cleared and date-based tables start from their configured `initial_from` (currently `2026-01-01`). A separate `src\run_report.toml` file records the latest run; `src\run_history.toml` preserves every completed or failed run, including its source/target database names and duration. Set `DAILY_REPORT_FILE` or `DAILY_HISTORY_FILE` to move these files. Date-based groups append each Arrow batch with `INSERT ... FORMAT ArrowStream`. The `master` group uses `mode: replace`: it loads a temporary table, then drops and renames it into place only after the full load succeeds.
 
+Set `full_load: false` for normal checkpoint-based operation. Set it temporarily to `true` to ignore saved checkpoints and read date-based tables from `full_load_from` through the fixed UTC run cutoff. Use the clear ISO-8601 format `YYYY-MM-DDTHH:MM:SSZ`, for example `2026-01-01T00:00:00Z`, then set it back to `false` after the backfill.
+
 While a table is running, the terminal shows a small spinner and the number of rows appended so far. It changes to `[OK]` only after the checkpoint is saved.
 
 Date groups use `VisitDate` or `UpdateDate` and the configured `initial_from` on their first run. Later runs use the saved timestamp through the current UTC time. The `master` group has no date column, follows its configured `1=1` clause, and replaces its ClickHouse tables on every run.
