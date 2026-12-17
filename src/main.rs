@@ -316,6 +316,14 @@ fn load_table(source: &mut impl Connection, target: &mut impl Connection, config
         Some(start) => format!("{} -> {}", start.format("%Y-%m-%d %H:%M:%S UTC"), to.format("%Y-%m-%d %H:%M:%S UTC")),
         None => format!("full table -> {}", to.format("%Y-%m-%d %H:%M:%S UTC")),
     };
+    progress.println(format!(
+        "MSSQL [{} / {}]\n ->\nClickHouse [{}:{} / {}]\n\nAppending {table}\n[{window_label}]",
+        config.databases.source.server,
+        config.databases.source.database,
+        config.databases.target.host,
+        config.databases.target.port,
+        config.databases.target.database,
+    ));
     while let Some(batch) = reader.next() {
         let batch = match batch {
             Ok(batch) => batch,
@@ -325,7 +333,7 @@ fn load_table(source: &mut impl Connection, target: &mut impl Connection, config
             }
         };
         rows += batch.num_rows();
-        progress.set_message(format!("Appending {table} [{window_label}]: {rows} rows"));
+        progress.set_message(format!("{rows} rows"));
         let mut insert = target.new_statement()?;
         insert.set_sql_query(&insert_sql)?;
         insert.bind(batch)?;
