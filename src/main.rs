@@ -116,6 +116,20 @@ struct RunHistory {
     runs: Vec<RunReport>,
 }
 
+struct LoadError {
+    error: anyhow::Error,
+    published: bool,
+}
+
+impl LoadError {
+    fn before_publish(error: anyhow::Error) -> Self { Self { error, published: false } }
+    fn after_publish(error: anyhow::Error) -> Self { Self { error, published: true } }
+}
+
+impl From<anyhow::Error> for LoadError {
+    fn from(error: anyhow::Error) -> Self { Self::before_publish(error) }
+}
+
 fn default_status() -> String { "never_run".into() }
 
 fn default_port() -> u16 { 8123 }
@@ -255,11 +269,38 @@ fn main() -> Result<()> {
                 None => format!("full table through {}", window_to.format("%Y-%m-%d %H:%M:%S UTC")),
             };
             progress.set_message(format!("[{}/{}] Loading {table}: {window_label}", index + 1, jobs.len()));
-            let mut source = source_db.new_connection()?;
-            if let Err(error) = load_table(&mut source, &mut target, &config, group, table, window_from, window_to, &progress) {
+            let mut final_error = None;
+            let mut loaded = false;
+            for attempt in 1..=3 {
+                if attempt > 1 {
+                    let delay_seconds = 5 * (1 << (attempt - 2));
+                    progress.println(format!("Retrying {table} [{window_label}] in {delay_seconds}s (attempt {attempt}/3)"));
+                    thread::sleep(Duration::from_secs(delay_seconds));
+                }
+                let attempt_result = match source_db.new_connection() {
+                    Ok(mut source) => load_table(&mut source, &mut target, &config, group, table, window_from, window_to, &progress),
+                    Err(error) => Err(LoadError::before_publish(error.into())),
+                };
+                match attempt_result {
+                    Ok(()) => {
+                        loaded = true;
+                        break;
+                    }
+                    Err(error) if !error.published && attempt < 3 => {
+                        progress.println(format!("Attempt {attempt}/3 failed before publish: {}", error.error));
+                        final_error = Some(error);
+                    }
+                    Err(error) => {
+                        final_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            if !loaded {
+                let error = final_error.expect("a failed attempt must have an error");
                 state.status = "failed".into();
                 state.failed_table = Some(format!("{table} [{window_label}]"));
-                state.error = Some(format!("{error:#}"));
+                state.error = Some(format!("{}", error.error));
                 save_state(&state_path, &state)?;
                 report.status = "failed".into();
                 report.completed_at = Some(Utc::now().to_rfc3339());
@@ -267,10 +308,10 @@ fn main() -> Result<()> {
                 report.duration_seconds = Some(duration_seconds);
                 report.duration_minutes = Some(duration_seconds / 60.0);
                 report.failed_table = Some(format!("{table} [{window_label}]"));
-                report.error = Some(format!("{error:#}"));
+                report.error = Some(format!("{}", error.error));
                 save_report(&report_path, &report)?;
                 append_history(&history_path, &report)?;
-                return Err(error).with_context(|| format!("Loading {table} for {window_label}"));
+                return Err(error.error).with_context(|| format!("Loading {table} for {window_label}"));
             }
             state.checkpoints.insert(table.clone(), window_to.to_rfc3339());
             save_state(&state_path, &state)?;
@@ -292,7 +333,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn load_table(source: &mut impl Connection, target: &mut impl Connection, config: &Config, group: &TableGroup, table: &str, from: Option<DateTime<Utc>>, to: DateTime<Utc>, progress: &ProgressBar) -> Result<()> {
+fn load_table(source: &mut impl Connection, target: &mut impl Connection, config: &Config, group: &TableGroup, table: &str, from: Option<DateTime<Utc>>, to: DateTime<Utc>, progress: &ProgressBar) -> std::result::Result<(), LoadError> {
     let source_table = format!("{}.[dbo].{}", quote_mssql(&config.databases.source.database), quote_mssql(table));
     let where_sql = dynamic_where(group, from, to)?;
     let projection_query = format!("SELECT TOP (0) * FROM {source_table}{where_sql}");
@@ -317,9 +358,24 @@ fn load_table(source: &mut impl Connection, target: &mut impl Connection, config
     execute_update(target, &create_table_sql(&db, &stage_table, schema.as_ref())?)?;
 
     let query = format!("SELECT {projection} FROM {source_table}{where_sql}");
-    let mut read_stmt = source.new_statement()?;
-    read_stmt.set_sql_query(&query)?;
-    let mut reader = read_stmt.execute()?;
+    let mut read_stmt = match source.new_statement() {
+        Ok(statement) => statement,
+        Err(error) => {
+            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+            return Err(error.into());
+        }
+    };
+    if let Err(error) = read_stmt.set_sql_query(&query) {
+        let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+        return Err(error.into());
+    }
+    let mut reader = match read_stmt.execute() {
+        Ok(reader) => reader,
+        Err(error) => {
+            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+            return Err(error.into());
+        }
+    };
     let insert_sql = format!("INSERT INTO {db}.{stage_table} FORMAT ArrowStream");
     let mut rows = 0usize;
     let window_label = match from {
@@ -337,21 +393,44 @@ fn load_table(source: &mut impl Connection, target: &mut impl Connection, config
         };
         rows += batch.num_rows();
         progress.set_message(format!("{rows} rows"));
-        let mut insert = target.new_statement()?;
-        insert.set_sql_query(&insert_sql)?;
-        insert.bind(batch)?;
+        let mut insert = match target.new_statement() {
+            Ok(insert) => insert,
+            Err(error) => {
+                let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = insert.set_sql_query(&insert_sql) {
+            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+            return Err(error.into());
+        }
+        if let Err(error) = insert.bind(batch) {
+            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+            return Err(error.into());
+        }
         if let Err(error) = insert.execute_update() {
             let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
             return Err(error.into());
         }
     }
     if matches!(group.mode, LoadMode::Replace) {
-        execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{target_table}"))?;
-        execute_update(target, &format!("RENAME TABLE {db}.{stage_table} TO {db}.{target_table}"))?;
+        if let Err(error) = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{target_table}")) {
+            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+            return Err(LoadError::after_publish(error));
+        }
+        if let Err(error) = execute_update(target, &format!("RENAME TABLE {db}.{stage_table} TO {db}.{target_table}")) {
+            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+            return Err(LoadError::after_publish(error));
+        }
         println!("  replaced {table} with {rows} rows");
     } else {
-        execute_update(target, &format!("INSERT INTO {db}.{target_table} SELECT * FROM {db}.{stage_table}"))?;
-        execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"))?;
+        if let Err(error) = execute_update(target, &format!("INSERT INTO {db}.{target_table} SELECT * FROM {db}.{stage_table}")) {
+            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+            return Err(LoadError::after_publish(error));
+        }
+        if let Err(error) = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}")) {
+            return Err(LoadError::after_publish(error));
+        }
         println!("  appended {rows} rows");
     }
     Ok(())
