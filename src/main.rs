@@ -36,6 +36,8 @@ struct TargetConfig {
     #[serde(default = "default_port")]
     port: u16,
     database: String,
+    #[serde(default = "default_staging_database")]
+    staging_database: String,
     user: String,
     password: String,
 }
@@ -133,6 +135,7 @@ impl From<anyhow::Error> for LoadError {
 fn default_status() -> String { "never_run".into() }
 
 fn default_port() -> u16 { 8123 }
+fn default_staging_database() -> String { "sys".into() }
 fn default_month_sleep_seconds() -> u64 { 5 }
 
 fn main() -> Result<()> {
@@ -350,33 +353,34 @@ fn load_table(source: &mut impl Connection, target: &mut impl Connection, config
     let schema = typed_reader.schema();
     drop(typed_reader);
     let db = quote_ch(&config.databases.target.database);
+    let staging_db = quote_ch(&config.databases.target.staging_database);
     let target_table = quote_ch(table);
     let stage_table = quote_ch(&format!("__daily_stage_{}_{}", table, Uuid::new_v4().simple()));
     if matches!(group.mode, LoadMode::Append) {
         execute_update(target, &create_table_sql(&db, &target_table, schema.as_ref())?)?;
     }
-    execute_update(target, &create_table_sql(&db, &stage_table, schema.as_ref())?)?;
+    execute_update(target, &create_table_sql(&staging_db, &stage_table, schema.as_ref())?)?;
 
     let query = format!("SELECT {projection} FROM {source_table}{where_sql}");
     let mut read_stmt = match source.new_statement() {
         Ok(statement) => statement,
         Err(error) => {
-            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {staging_db}.{stage_table}"));
             return Err(error.into());
         }
     };
     if let Err(error) = read_stmt.set_sql_query(&query) {
-        let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+        let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {staging_db}.{stage_table}"));
         return Err(error.into());
     }
     let mut reader = match read_stmt.execute() {
         Ok(reader) => reader,
         Err(error) => {
-            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {staging_db}.{stage_table}"));
             return Err(error.into());
         }
     };
-    let insert_sql = format!("INSERT INTO {db}.{stage_table} FORMAT ArrowStream");
+    let insert_sql = format!("INSERT INTO {staging_db}.{stage_table} FORMAT ArrowStream");
     let mut rows = 0usize;
     let window_label = match from {
         Some(start) => format!("{} -> {}", start.format("%Y-%m-%d %H:%M:%S UTC"), to.format("%Y-%m-%d %H:%M:%S UTC")),
@@ -387,7 +391,7 @@ fn load_table(source: &mut impl Connection, target: &mut impl Connection, config
         let batch = match batch {
             Ok(batch) => batch,
             Err(error) => {
-                let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+                let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {staging_db}.{stage_table}"));
                 return Err(error.into());
             }
         };
@@ -396,39 +400,39 @@ fn load_table(source: &mut impl Connection, target: &mut impl Connection, config
         let mut insert = match target.new_statement() {
             Ok(insert) => insert,
             Err(error) => {
-                let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+                let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {staging_db}.{stage_table}"));
                 return Err(error.into());
             }
         };
         if let Err(error) = insert.set_sql_query(&insert_sql) {
-            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {staging_db}.{stage_table}"));
             return Err(error.into());
         }
         if let Err(error) = insert.bind(batch) {
-            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {staging_db}.{stage_table}"));
             return Err(error.into());
         }
         if let Err(error) = insert.execute_update() {
-            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {staging_db}.{stage_table}"));
             return Err(error.into());
         }
     }
     if matches!(group.mode, LoadMode::Replace) {
         if let Err(error) = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{target_table}")) {
-            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {staging_db}.{stage_table}"));
             return Err(LoadError::after_publish(error));
         }
-        if let Err(error) = execute_update(target, &format!("RENAME TABLE {db}.{stage_table} TO {db}.{target_table}")) {
-            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+        if let Err(error) = execute_update(target, &format!("RENAME TABLE {staging_db}.{stage_table} TO {db}.{target_table}")) {
+            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {staging_db}.{stage_table}"));
             return Err(LoadError::after_publish(error));
         }
         println!("  replaced {table} with {rows} rows");
     } else {
-        if let Err(error) = execute_update(target, &format!("INSERT INTO {db}.{target_table} SELECT * FROM {db}.{stage_table}")) {
-            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}"));
+        if let Err(error) = execute_update(target, &format!("INSERT INTO {db}.{target_table} SELECT * FROM {staging_db}.{stage_table}")) {
+            let _ = execute_update(target, &format!("DROP TABLE IF EXISTS {staging_db}.{stage_table}"));
             return Err(LoadError::after_publish(error));
         }
-        if let Err(error) = execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{stage_table}")) {
+        if let Err(error) = execute_update(target, &format!("DROP TABLE IF EXISTS {staging_db}.{stage_table}")) {
             return Err(LoadError::after_publish(error));
         }
         println!("  appended {rows} rows");

@@ -15,7 +15,7 @@ $env:MSSQL_PASSWORD = "<SQL Server password>"
 $env:CLICKHOUSE_PASSWORD = "<ClickHouse password>"
 ```
 
-Table groups and loading settings live in `config\pipeline.yml`. MSSQL and ClickHouse hosts, databases, users, and passwords live separately in `config\db_connection.yml`; passwords stay outside Git through environment variables. Set `DAILY_CONNECTION_FILE` if the connection file has another path. For backward compatibility, a combined `databases` section in `pipeline.yml` is used when the separate file does not exist.
+Table groups and loading settings live in `config\pipeline.yml`. MSSQL and ClickHouse hosts, databases, users, passwords, and the writable ClickHouse `staging_database` live separately in `config\db_connection.yml`; staging defaults to `sys` and is never created by the loader. Production tables remain in the target `database`, while temporary tables are created and cleaned in `staging_database`. Passwords stay outside Git through environment variables. Set `DAILY_CONNECTION_FILE` if the connection file has another path. For backward compatibility, a combined `databases` section in `pipeline.yml` is used when the separate file does not exist.
 
 The dependencies can be added to a fresh project with:
 

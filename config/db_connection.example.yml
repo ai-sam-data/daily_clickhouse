@@ -8,5 +8,6 @@ databases:
     host: "172.236.185.118"
     port: 8123
     database: "Emami_OneApp_Migration"
+    staging_database: "sys"
     user: "migration_user"
     password: "${CLICKHOUSE_PASSWORD}"
