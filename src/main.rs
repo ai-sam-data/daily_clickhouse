@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 use url::Url;
+use uuid::Uuid;
 
 #[derive(Debug, Deserialize)]
 struct Config {
@@ -39,6 +40,16 @@ struct TableGroup {
     where_clause: Option<String>,
     date_column: Option<String>,
     initial_from: Option<String>,
+    #[serde(default)]
+    mode: LoadMode,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+enum LoadMode {
+    #[default]
+    Append,
+    Replace,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -151,13 +162,17 @@ fn load_table(source: &mut impl Connection, target: &mut impl Connection, config
     let schema = typed_reader.schema();
     drop(typed_reader);
     let db = quote_ch(&config.databases.target.database);
-    execute_update(target, &create_table_sql(&db, &quote_ch(table), schema.as_ref())?)?;
+    let destination = match group.mode {
+        LoadMode::Append => quote_ch(table),
+        LoadMode::Replace => quote_ch(&format!("__daily_stage_{}_{}", table, Uuid::new_v4().simple())),
+    };
+    execute_update(target, &create_table_sql(&db, &destination, schema.as_ref())?)?;
 
     let query = format!("SELECT {projection} FROM {source_table}{where_sql}");
     let mut read_stmt = source.new_statement()?;
     read_stmt.set_sql_query(&query)?;
     let mut reader = read_stmt.execute()?;
-    let insert_sql = format!("INSERT INTO {db}.{} FORMAT ArrowStream", quote_ch(table));
+    let insert_sql = format!("INSERT INTO {db}.{destination} FORMAT ArrowStream");
     let mut rows = 0usize;
     while let Some(batch) = reader.next() {
         let batch = batch?;
@@ -168,7 +183,14 @@ fn load_table(source: &mut impl Connection, target: &mut impl Connection, config
         insert.bind(batch)?;
         insert.execute_update()?;
     }
-    println!("  appended {rows} rows");
+    if matches!(group.mode, LoadMode::Replace) {
+        let target_table = quote_ch(table);
+        execute_update(target, &format!("DROP TABLE IF EXISTS {db}.{target_table}"))?;
+        execute_update(target, &format!("RENAME TABLE {db}.{destination} TO {db}.{target_table}"))?;
+        println!("  replaced {table} with {rows} rows");
+    } else {
+        println!("  appended {rows} rows");
+    }
     Ok(())
 }
 
