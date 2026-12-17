@@ -312,6 +312,10 @@ fn load_table(source: &mut impl Connection, target: &mut impl Connection, config
     let mut reader = read_stmt.execute()?;
     let insert_sql = format!("INSERT INTO {db}.{stage_table} FORMAT ArrowStream");
     let mut rows = 0usize;
+    let window_label = match from {
+        Some(start) => format!("{} -> {}", start.format("%Y-%m-%d %H:%M:%S UTC"), to.format("%Y-%m-%d %H:%M:%S UTC")),
+        None => format!("full table -> {}", to.format("%Y-%m-%d %H:%M:%S UTC")),
+    };
     while let Some(batch) = reader.next() {
         let batch = match batch {
             Ok(batch) => batch,
@@ -321,7 +325,7 @@ fn load_table(source: &mut impl Connection, target: &mut impl Connection, config
             }
         };
         rows += batch.num_rows();
-        progress.set_message(format!("Appending {table}: {rows} rows"));
+        progress.set_message(format!("Appending {table} [{window_label}]: {rows} rows"));
         let mut insert = target.new_statement()?;
         insert.set_sql_query(&insert_sql)?;
         insert.bind(batch)?;
