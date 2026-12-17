@@ -104,7 +104,9 @@ struct RunReport {
     source_database: String,
     target_server: String,
     target_database: String,
+    #[serde(default)]
     full_load: bool,
+    #[serde(default)]
     full_load_from: Option<String>,
 }
 
