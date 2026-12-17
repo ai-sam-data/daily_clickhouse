@@ -79,6 +79,8 @@ struct RunReport {
     #[serde(default)]
     duration_seconds: Option<f64>,
     #[serde(default)]
+    duration_minutes: Option<f64>,
+    #[serde(default)]
     run_cutoff: Option<String>,
     #[serde(default)]
     failed_table: Option<String>,
@@ -129,6 +131,7 @@ fn main() -> Result<()> {
         started_at: Some(run_started.to_rfc3339()),
         completed_at: None,
         duration_seconds: None,
+        duration_minutes: None,
         run_cutoff: Some(run_cutoff.to_rfc3339()),
         failed_table: None,
         error: None,
@@ -174,7 +177,9 @@ fn main() -> Result<()> {
             save_state(&state_path, &state)?;
             report.status = "failed".into();
             report.completed_at = Some(Utc::now().to_rfc3339());
-            report.duration_seconds = Some(run_timer.elapsed().as_secs_f64());
+            let duration_seconds = run_timer.elapsed().as_secs_f64();
+            report.duration_seconds = Some(duration_seconds);
+            report.duration_minutes = Some(duration_seconds / 60.0);
             report.failed_table = Some(table.clone());
             report.error = Some(format!("{error:#}"));
             save_report(&report_path, &report)?;
@@ -189,7 +194,9 @@ fn main() -> Result<()> {
     save_state(&state_path, &state)?;
     report.status = "completed".into();
     report.completed_at = Some(Utc::now().to_rfc3339());
-    report.duration_seconds = Some(run_timer.elapsed().as_secs_f64());
+    let duration_seconds = run_timer.elapsed().as_secs_f64();
+    report.duration_seconds = Some(duration_seconds);
+    report.duration_minutes = Some(duration_seconds / 60.0);
     save_report(&report_path, &report)?;
     Ok(())
 }
