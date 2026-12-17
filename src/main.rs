@@ -214,6 +214,14 @@ fn main() -> Result<()> {
     let mut target = target_db.new_connection()?;
     let db = quote_ch(&config.databases.target.database);
     execute_update(&mut target, &format!("CREATE DATABASE IF NOT EXISTS {db}"))?;
+    println!(
+        "MSSQL [{} / {}]\n ->\nClickHouse [{}:{} / {}]\n",
+        config.databases.source.server,
+        config.databases.source.database,
+        config.databases.target.host,
+        config.databases.target.port,
+        config.databases.target.database,
+    );
 
     let now = run_cutoff;
     for (index, (group_name, table)) in jobs.iter().enumerate() {
@@ -316,14 +324,7 @@ fn load_table(source: &mut impl Connection, target: &mut impl Connection, config
         Some(start) => format!("{} -> {}", start.format("%Y-%m-%d %H:%M:%S UTC"), to.format("%Y-%m-%d %H:%M:%S UTC")),
         None => format!("full table -> {}", to.format("%Y-%m-%d %H:%M:%S UTC")),
     };
-    progress.println(format!(
-        "MSSQL [{} / {}]\n ->\nClickHouse [{}:{} / {}]\n\nAppending {table}\n[{window_label}]",
-        config.databases.source.server,
-        config.databases.source.database,
-        config.databases.target.host,
-        config.databases.target.port,
-        config.databases.target.database,
-    ));
+    progress.println(format!("Appending {table}\n[{window_label}]"));
     while let Some(batch) = reader.next() {
         let batch = match batch {
             Ok(batch) => batch,
